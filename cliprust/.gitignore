@@ -1,0 +1,25 @@
+/target/
+**/*.rs.bk
+**/*.pdb
+
+# OS/Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Config/data
+config.toml
+clips.db
+
+# Rust
+Cargo.lock
+
+# Windows build
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb

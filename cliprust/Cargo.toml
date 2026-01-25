@@ -1,0 +1,21 @@
+[package]
+name = "cliprust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1.0"
+arboard = "3.4"
+chrono = "0.4"
+directories = "5.0"
+eframe = "0.29"
+global-hotkey = "0.6"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+toml = "0.8"
+tray-icon = "0.17"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
