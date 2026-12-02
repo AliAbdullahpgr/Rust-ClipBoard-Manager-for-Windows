@@ -2,6 +2,10 @@
 name = "cliprust"
 version = "0.1.0"
 edition = "2021"
+authors = ["ClipRust Contributors"]
+description = "A fast, minimalist clipboard manager for Windows."
+repository = "https://github.com/AliAbdullahpgr/Rust-ClipBoard-Manager-for-Windows"
+homepage = "https://github.com/AliAbdullahpgr/Rust-ClipBoard-Manager-for-Windows"
 
 [dependencies]
 anyhow = "1.0"
@@ -10,12 +14,19 @@ chrono = "0.4"
 directories = "5.0"
 eframe = "0.29"
 global-hotkey = "0.6"
+raw-window-handle = "0.6"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 toml = "0.8"
 tray-icon = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[package.metadata.wix]
+eula = false
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

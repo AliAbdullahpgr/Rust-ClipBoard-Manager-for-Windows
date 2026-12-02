@@ -1,5 +1,7 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc::Receiver, Arc, Mutex};
+use std::time::Duration;
 
 use arboard::Clipboard;
 use chrono::{DateTime, Utc};
@@ -9,9 +11,28 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+#[cfg(windows)]
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, 
+    GetWindowThreadProcessId, MoveWindow, SetForegroundWindow, ShowWindow,
+    SW_HIDE, SW_RESTORE, SW_SHOW,
+};
+
 use crate::db::Db;
 use crate::models::{Clip, Settings};
 use crate::AppEvent;
+
+// Global state for window management
+static WINDOW_HWND: AtomicUsize = AtomicUsize::new(0);
+static WANT_VISIBLE: AtomicBool = AtomicBool::new(true);
+
+// Store original window position
+static ORIGINAL_X: AtomicUsize = AtomicUsize::new(100);
+static ORIGINAL_Y: AtomicUsize = AtomicUsize::new(100);
+static ORIGINAL_W: AtomicUsize = AtomicUsize::new(420);
+static ORIGINAL_H: AtomicUsize = AtomicUsize::new(600);
 
 pub struct ClipboardApp {
     db: Db,
@@ -20,6 +41,8 @@ pub struct ClipboardApp {
     receiver: Receiver<AppEvent>,
     clips: Vec<Clip>,
     search: String,
+    selected_index: Option<usize>,
+    scroll_to_selected: bool,
     total_count: usize,
     filtered_count: usize,
     refresh_needed: bool,
@@ -30,12 +53,15 @@ pub struct ClipboardApp {
     hotkey_manager: Option<GlobalHotKeyManager>,
     hotkey_id: Option<u32>,
     hotkey_failed: bool,
+    repaint_thread_started: bool,
     window_visible: bool,
-    pending_visibility: Option<bool>,
+    first_frame: bool,
+    frame_count: u32,
     clear_confirm: bool,
     show_settings: bool,
     quitting: bool,
     error: Option<String>,
+    debug_msg: Option<String>,
 }
 
 struct TrayMenuIds {
@@ -47,6 +73,123 @@ enum ClipAction {
     Copy(String),
     Delete(i64),
     TogglePin(i64, bool),
+}
+
+#[cfg(windows)]
+fn get_current_process_id() -> u32 {
+    std::process::id()
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let our_pid = lparam.0 as u32;
+    let mut window_pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
+    
+    if window_pid == our_pid {
+        let len = GetWindowTextLengthW(hwnd);
+        if len > 0 {
+            let mut buffer: Vec<u16> = vec![0; (len + 1) as usize];
+            let actual_len = GetWindowTextW(hwnd, &mut buffer);
+            if actual_len > 0 {
+                let title = String::from_utf16_lossy(&buffer[..actual_len as usize]);
+                if title.contains("ClipRust") {
+                    WINDOW_HWND.store(hwnd.0 as usize, Ordering::SeqCst);
+                    
+                    // Save original position
+                    let mut rect = RECT::default();
+                    if GetWindowRect(hwnd, &mut rect).is_ok() {
+                        ORIGINAL_X.store(rect.left as usize, Ordering::SeqCst);
+                        ORIGINAL_Y.store(rect.top as usize, Ordering::SeqCst);
+                        ORIGINAL_W.store((rect.right - rect.left) as usize, Ordering::SeqCst);
+                        ORIGINAL_H.store((rect.bottom - rect.top) as usize, Ordering::SeqCst);
+                    }
+                    
+                    return BOOL(0);
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+#[cfg(windows)]
+fn find_our_window() -> bool {
+    let pid = get_current_process_id();
+    unsafe {
+        let _ = EnumWindows(Some(enum_windows_callback), LPARAM(pid as isize));
+    }
+    WINDOW_HWND.load(Ordering::SeqCst) != 0
+}
+
+#[cfg(not(windows))]
+fn find_our_window() -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn native_show_window() -> bool {
+    let hwnd_val = WINDOW_HWND.load(Ordering::SeqCst);
+    if hwnd_val != 0 {
+        unsafe {
+            let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+            
+            // Move window back to original position
+            let x = ORIGINAL_X.load(Ordering::SeqCst) as i32;
+            let y = ORIGINAL_Y.load(Ordering::SeqCst) as i32;
+            let w = ORIGINAL_W.load(Ordering::SeqCst) as i32;
+            let h = ORIGINAL_H.load(Ordering::SeqCst) as i32;
+            
+            let _ = MoveWindow(hwnd, x, y, w, h, true);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn native_show_window() -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn native_hide_window() -> bool {
+    let hwnd_val = WINDOW_HWND.load(Ordering::SeqCst);
+    if hwnd_val != 0 {
+        unsafe {
+            let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+            
+            // Save current position before hiding
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                // Only save if window is in a reasonable position (not off-screen)
+                if rect.left > -5000 {
+                    ORIGINAL_X.store(rect.left as usize, Ordering::SeqCst);
+                    ORIGINAL_Y.store(rect.top as usize, Ordering::SeqCst);
+                    ORIGINAL_W.store((rect.right - rect.left) as usize, Ordering::SeqCst);
+                    ORIGINAL_H.store((rect.bottom - rect.top) as usize, Ordering::SeqCst);
+                }
+            }
+            
+            // Move window off-screen AND hide it
+            let w = ORIGINAL_W.load(Ordering::SeqCst) as i32;
+            let h = ORIGINAL_H.load(Ordering::SeqCst) as i32;
+            let _ = MoveWindow(hwnd, -10000, -10000, w, h, false);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn native_hide_window() -> bool {
+    true
 }
 
 impl ClipboardApp {
@@ -62,6 +205,8 @@ impl ClipboardApp {
             .unwrap_or_default();
         let start_hidden = initial_settings.start_minimized;
 
+        WANT_VISIBLE.store(!start_hidden, Ordering::SeqCst);
+
         let mut app = Self {
             db,
             settings,
@@ -69,6 +214,8 @@ impl ClipboardApp {
             receiver,
             clips: Vec::new(),
             search: String::new(),
+            selected_index: if start_hidden { None } else { Some(0) },
+            scroll_to_selected: !start_hidden,
             total_count: 0,
             filtered_count: 0,
             refresh_needed: true,
@@ -79,12 +226,15 @@ impl ClipboardApp {
             hotkey_manager: None,
             hotkey_id: None,
             hotkey_failed: false,
+            repaint_thread_started: false,
             window_visible: !start_hidden,
-            pending_visibility: if start_hidden { Some(false) } else { None },
+            first_frame: true,
+            frame_count: 0,
             clear_confirm: false,
             show_settings: false,
             quitting: false,
             error: None,
+            debug_msg: None,
         };
 
         app.refresh_clips();
@@ -101,6 +251,7 @@ impl ClipboardApp {
             Err(err) => self.error = Some(err.to_string()),
         }
 
+        self.clamp_selection();
         self.total_count = self.db.count(None).unwrap_or(self.filtered_count);
     }
 
@@ -113,6 +264,44 @@ impl ClipboardApp {
         }
     }
 
+    fn search_id() -> egui::Id {
+        egui::Id::new("search_input")
+    }
+
+    fn set_selected(&mut self, index: Option<usize>) {
+        if self.selected_index != index {
+            self.selected_index = index;
+            self.scroll_to_selected = index.is_some();
+        }
+    }
+
+    fn select_top(&mut self) {
+        let next = if self.clips.is_empty() { None } else { Some(0) };
+        self.set_selected(next);
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.clips.len();
+        let next = match self.selected_index {
+            Some(_) if len == 0 => None,
+            Some(index) if index >= len => Some(len.saturating_sub(1)),
+            other => other,
+        };
+        self.set_selected(next);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.clips.is_empty() {
+            self.set_selected(None);
+            return;
+        }
+
+        let len = self.clips.len();
+        let current = self.selected_index.unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
+        self.set_selected(Some(next));
+    }
+
     fn copy_to_clipboard(&mut self, content: &str) {
         if self.clipboard.is_none() {
             self.clipboard = Clipboard::new().ok();
@@ -123,16 +312,45 @@ impl ClipboardApp {
         }
     }
 
-    fn toggle_visibility(&mut self, ctx: &egui::Context) {
-        let visible = !self.window_visible;
-        self.set_visibility(ctx, visible);
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.debug_msg = Some(format!("show_window called, hwnd={}", WINDOW_HWND.load(Ordering::SeqCst)));
+        
+        self.window_visible = true;
+        WANT_VISIBLE.store(true, Ordering::SeqCst);
+        
+        let success = native_show_window();
+        self.debug_msg = Some(format!("native_show_window returned: {}", success));
+        
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        
+        self.select_top();
+        self.refresh_needed = true;
+        ctx.request_repaint();
     }
 
-    fn set_visibility(&mut self, ctx: &egui::Context, visible: bool) {
-        self.window_visible = visible;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
-        if visible {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.debug_msg = Some(format!("hide_window called, hwnd={}", WINDOW_HWND.load(Ordering::SeqCst)));
+        
+        self.window_visible = false;
+        WANT_VISIBLE.store(false, Ordering::SeqCst);
+        
+        let success = native_hide_window();
+        self.debug_msg = Some(format!("native_hide_window returned: {}", success));
+        
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.request_repaint();
+    }
+
+    fn toggle_visibility(&mut self, ctx: &egui::Context) {
+        self.debug_msg = Some(format!("toggle called, visible={}, hwnd={}", 
+            self.window_visible, WINDOW_HWND.load(Ordering::SeqCst)));
+        
+        if self.window_visible {
+            self.hide_window(ctx);
+        } else {
+            self.show_window(ctx);
         }
     }
 
@@ -147,7 +365,7 @@ impl ClipboardApp {
         }
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.set_visibility(ctx, false);
+            self.hide_window(ctx);
         }
     }
 
@@ -221,6 +439,7 @@ impl ClipboardApp {
             let toggle_id = menu_ids.toggle.clone();
             let quit_id = menu_ids.quit.clone();
             while let Ok(event) = MenuEvent::receiver().try_recv() {
+                self.debug_msg = Some("Tray menu event received".to_string());
                 if event.id == toggle_id {
                     self.toggle_visibility(ctx);
                 } else if event.id == quit_id {
@@ -236,6 +455,7 @@ impl ClipboardApp {
                 ..
             } = event
             {
+                self.debug_msg = Some(format!("Tray click: {:?} {:?}", button, button_state));
                 if button == tray_icon::MouseButton::Left
                     && button_state == tray_icon::MouseButtonState::Up
                 {
@@ -251,6 +471,7 @@ impl ClipboardApp {
         };
 
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+            self.debug_msg = Some(format!("Hotkey event: id={}, state={:?}", event.id, event.state));
             if event.id == hotkey_id && event.state == HotKeyState::Pressed {
                 self.toggle_visibility(ctx);
             }
@@ -265,12 +486,85 @@ impl ClipboardApp {
         }
     }
 
+    fn ensure_repaint_driver(&mut self, ctx: &egui::Context) {
+        if self.repaint_thread_started {
+            return;
+        }
+
+        self.repaint_thread_started = true;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(50));
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        let search_id = Self::search_id();
+        let search_has_focus = ctx.memory(|mem| mem.has_focus(search_id));
+
+        if search_has_focus && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+            self.search.clear();
+            self.refresh_needed = true;
+            self.set_selected(Some(0));
+            ctx.memory_mut(|mem| mem.surrender_focus(search_id));
+            return;
+        }
+
+        if !search_has_focus && ctx.input(|input| input.key_pressed(egui::Key::S)) {
+            ctx.memory_mut(|mem| mem.request_focus(search_id));
+        }
+
+        if !search_has_focus && ctx.input(|input| input.key_pressed(egui::Key::ArrowUp)) {
+            self.move_selection(-1);
+        }
+
+        if !search_has_focus && ctx.input(|input| input.key_pressed(egui::Key::ArrowDown)) {
+            self.move_selection(1);
+        }
+
+        if !search_has_focus && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+            if let Some(index) = self.selected_index {
+                if let Some(clip) = self.clips.get(index) {
+                    let clip_id = clip.id;
+                    let clip_content = clip.content.clone();
+                    self.copy_to_clipboard(&clip_content);
+                    let _ = self.db.update_clip_timestamp(clip_id);
+                    self.refresh_needed = true;
+                    self.set_selected(Some(0));
+                    self.hide_window(ctx);
+                }
+            }
+        }
+
+        if !search_has_focus && ctx.input(|input| input.key_pressed(egui::Key::D)) {
+            if let Some(index) = self.selected_index {
+                if let Some(clip) = self.clips.get(index) {
+                    let _ = self.db.delete_clip(clip.id);
+                    self.refresh_needed = true;
+                }
+            }
+        }
+
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if search_has_focus {
+                ctx.memory_mut(|mem| mem.surrender_focus(search_id));
+            }
+            if self.selected_index.is_some() {
+                self.set_selected(None);
+            } else {
+                self.hide_window(ctx);
+            }
+        }
+    }
+
     fn draw_top_bar(&mut self, ui: &mut egui::Ui) -> bool {
         let mut refresh = false;
         ui.horizontal(|ui| {
             ui.label("Search:");
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
+                    .id(Self::search_id())
                     .hint_text("Search clips...")
                     .desired_width(f32::INFINITY),
             );
@@ -286,13 +580,11 @@ impl ClipboardApp {
     }
 
     fn draw_footer(&mut self, ui: &mut egui::Ui) {
+        let hwnd = WINDOW_HWND.load(Ordering::SeqCst);
         let label = if self.current_search().is_some() {
-            format!(
-                "{} of {} clips",
-                self.filtered_count, self.total_count
-            )
+            format!("{} of {} clips | HWND: {}", self.filtered_count, self.total_count, hwnd)
         } else {
-            format!("{} clips stored", self.total_count)
+            format!("{} clips | HWND: {} | vis: {}", self.total_count, hwnd, self.window_visible)
         };
 
         ui.horizontal(|ui| {
@@ -307,9 +599,17 @@ impl ClipboardApp {
 
     fn draw_clip_list(&mut self, ui: &mut egui::Ui) -> Vec<ClipAction> {
         let mut actions = Vec::new();
+        let mut clicked_selection = None;
+        let selected_index = self.selected_index;
+        let mut scroll_to_selected = self.scroll_to_selected;
+        let hover_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(80, 140, 255));
+        let selected_stroke = egui::Stroke::new(2.0, egui::Color32::RED);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for clip in &self.clips {
-                ui.group(|ui| {
+            for (index, clip) in self.clips.iter().enumerate() {
+                let selected = selected_index == Some(index);
+                let frame = egui::Frame::group(ui.style());
+                let rounding = frame.rounding;
+                let inner = frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let preview = clip_preview(&clip.content, 120);
                         let response = ui.add(
@@ -319,6 +619,7 @@ impl ClipboardApp {
                         );
                         if response.clicked() {
                             actions.push(ClipAction::Copy(clip.content.clone()));
+                            clicked_selection = Some(index);
                         }
 
                         if clip.pinned {
@@ -328,9 +629,11 @@ impl ClipboardApp {
                         let pin_label = if clip.pinned { "Unpin" } else { "Pin" };
                         if ui.small_button(pin_label).clicked() {
                             actions.push(ClipAction::TogglePin(clip.id, !clip.pinned));
+                            clicked_selection = Some(index);
                         }
                         if ui.small_button("Delete").clicked() {
                             actions.push(ClipAction::Delete(clip.id));
+                            clicked_selection = Some(index);
                         }
                     });
 
@@ -338,9 +641,32 @@ impl ClipboardApp {
                     let time_label = relative_time(clip.created_at);
                     ui.label(egui::RichText::new(time_label).weak());
                 });
+                let response = inner.response.interact(egui::Sense::click());
+
+                if response.clicked() {
+                    clicked_selection = Some(index);
+                }
+
+                if selected && scroll_to_selected {
+                    response.scroll_to_me(Some(egui::Align::Center));
+                    scroll_to_selected = false;
+                }
+
+                if selected {
+                    ui.painter()
+                        .rect_stroke(response.rect, rounding, selected_stroke);
+                } else if response.hovered() {
+                    ui.painter()
+                        .rect_stroke(response.rect, rounding, hover_stroke);
+                }
                 ui.add_space(4.0);
             }
         });
+
+        self.scroll_to_selected = scroll_to_selected;
+        if let Some(index) = clicked_selection {
+            self.set_selected(Some(index));
+        }
 
         actions
     }
@@ -435,12 +761,36 @@ impl ClipboardApp {
 
 impl eframe::App for ClipboardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(visible) = self.pending_visibility.take() {
-            self.set_visibility(ctx, visible);
+        self.frame_count += 1;
+
+        // Find our window handle in the first few frames
+        if self.frame_count <= 20 && WINDOW_HWND.load(Ordering::SeqCst) == 0 {
+            find_our_window();
         }
 
+        // Handle first frame / start hidden
+        if self.first_frame {
+            self.first_frame = false;
+            let initial_settings = self.settings
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            if initial_settings.start_minimized {
+                // Delay hiding a bit to allow HWND capture
+                if self.frame_count > 5 {
+                    self.hide_window(ctx);
+                }
+            }
+        }
+
+        // Start repaint driver for event polling
+        self.ensure_repaint_driver(ctx);
+
+        // Setup tray and hotkey
         self.ensure_tray();
         self.ensure_hotkey();
+
+        // Handle all events
         self.handle_tray_events(ctx);
         self.handle_hotkey_events(ctx);
         self.handle_events();
@@ -451,6 +801,8 @@ impl eframe::App for ClipboardApp {
             self.refresh_needed = false;
         }
 
+        self.handle_keyboard(ctx);
+
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             if self.draw_top_bar(ui) {
                 self.refresh_needed = true;
@@ -459,6 +811,12 @@ impl eframe::App for ClipboardApp {
 
         egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
             self.draw_footer(ui);
+            
+            // Show debug message if any
+            if let Some(msg) = self.debug_msg.take() {
+                ui.colored_label(egui::Color32::YELLOW, msg);
+            }
+            
             if let Some(error) = self.error.take() {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
@@ -483,6 +841,9 @@ impl eframe::App for ClipboardApp {
 
         self.draw_settings_window(ctx);
         self.draw_clear_confirm(ctx);
+
+        // Keep requesting repaints for event responsiveness
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 }
 

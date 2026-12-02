@@ -129,6 +129,16 @@ impl Db {
         Ok(())
     }
 
+    pub fn update_clip_timestamp(&self, id: i64) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE clips SET created_at = CURRENT_TIMESTAMP WHERE id = ?1",
+            params![id],
+        )
+        .context("update clip timestamp")?;
+        Ok(())
+    }
+
     pub fn trim_unpinned(&self, max_unpinned: usize) -> Result<usize> {
         let conn = self.connect()?;
         if max_unpinned == 0 {
